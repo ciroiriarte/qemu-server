@@ -7991,7 +7991,10 @@ my sub clone_disk_check_io_uring {
 }
 
 my sub clone_disk_copy_data {
-    my ($storecfg, $source, $dest, $use_drive_mirror, $jobs, $completion, $qga, $bwlimit) = @_;
+    my (
+        $storecfg, $source, $dest, $use_drive_mirror, $jobs, $completion, $qga, $bwlimit,
+        $on_frozen,
+    ) = @_;
 
     my ($vmid, $drive, $size, $snapname) = $source->@{qw(vmid drive size snapname)};
     my ($newvmid, $newvolid, $dst_drivename, $dst_format) =
@@ -8006,6 +8009,9 @@ my sub clone_disk_copy_data {
         my $mirror_opts = {};
         $mirror_opts->{'guest-agent'} = $qga;
         $mirror_opts->{bwlimit} = $bwlimit if defined($bwlimit);
+        # Start any deferred offloaded copies inside the freeze this mirror's
+        # completion takes, putting every disk of the VM at one point in time.
+        $mirror_opts->{'on-frozen'} = $on_frozen if $on_frozen;
         PVE::QemuServer::BlockJob::mirror(
             $source_info,
             $dest_info,
@@ -8051,8 +8057,180 @@ my sub clone_disk_copy_data {
     return;
 }
 
+# Start every deferred storage-offloaded copy. Must be called with the guest frozen (or
+# suspended): the start is what captures each copy's point in time, so doing them all here
+# is what makes a multi-disk clone consistent.
+#
+# One batch, so that a backend able to capture several volumes at once
+# (copy_images_start()) does so.
+#
+# Kept cheap: the guest is stalled for the duration. The data movement runs
+# afterwards and is waited for by wait_deferred_copies(), with the guest running again.
+sub run_deferred_copies {
+    my ($storecfg, $deferred_copies, $quiesced) = @_;
+
+    return if !$deferred_copies;
+
+    # idempotent: never start a copy twice
+    my $pending = [grep { !$_->{started} } @$deferred_copies];
+    return if !scalar(@$pending);
+
+    # Without a freeze or suspend the starts would land at different instants while the
+    # guest writes, which is what deferring them is meant to prevent.
+    die "guest could not be frozen or suspended - not starting the offloaded copies\n"
+        if !$quiesced;
+
+    # vdisk_copy_start_group() flags each copy as it starts it, so a failure partway
+    # through leaves an accurate record of what is running.
+    PVE::Storage::vdisk_copy_start_group($storecfg, $pending);
+
+    return;
+}
+
+# Wait for the deferred copies to become independent of their sources. Runs with the
+# guest already thawed: only the starts need the freeze, not the data movement.
+sub wait_deferred_copies {
+    my ($storecfg, $deferred_copies) = @_;
+
+    return if !$deferred_copies;
+
+    for my $copy (@$deferred_copies) {
+        # Never accept an unstarted copy: its target is allocated but its
+        # content is undefined, so returning it would hand out a corrupt disk.
+        die "internal error - offloaded copy of '$copy->{source}' was never started\n"
+            if !$copy->{started};
+
+        print("waiting for offloaded copy of '$copy->{source}' to become independent\n");
+        PVE::Storage::vdisk_copy_wait(
+            $storecfg, $copy->{target}, $copy->{source}, sub { print("copy progress: $_[0]%\n") },
+        );
+    }
+}
+
+# Freeze the guest, start the deferred copies, thaw. Used when a clone has no mirror
+# jobs to rendezvous with (every disk was offloaded), so there is no
+# BlockJob::monitor() freeze to piggyback on. Quiesces the same way monitor() does.
+sub freeze_and_run_deferred_copies {
+    my ($storecfg, $vmid, $qga, $deferred_copies) = @_;
+
+    return if !$deferred_copies || !scalar(@$deferred_copies);
+
+    PVE::QemuServer::BlockJob::run_with_guest_quiesced(
+        $vmid, $qga, sub { run_deferred_copies($storecfg, $deferred_copies, @_) },
+    );
+
+    return;
+}
+
+# The copy-offload class to use for a full clone of this disk, or undef for the host-side
+# copy, and whether its start has to be deferred into the guest freeze.
+my sub clone_disk_offload_class {
+    my ($storecfg, $source, $dest, $storeid, $deferred_copies) = @_;
+
+    my ($running, $src_drivename, $drive, $snapname) =
+        $source->@{qw(running drivename drive snapname)};
+    my $dst_drivename = $dest->{drivename};
+
+    # Not for the special drives: cloudinit is regenerated rather than copied, efidisk0 is
+    # copied with a size-limited qemu-img dd, and tpmstate0 is allocated at the size its
+    # TPM version needs. An opaque backend copy reproduces none of that. Either side being
+    # special is disqualifying.
+    my $special_re = qr/^(?:efidisk0|tpmstate0)$/;
+    return if drive_is_cloudinit($drive);
+    return if defined($dst_drivename) && $dst_drivename =~ $special_re;
+    return if defined($src_drivename) && $src_drivename =~ $special_re;
+
+    # Multi-disk consistency is a VM-level property here: clone_vm() calls clone_disk()
+    # once per drive, and BlockJob::monitor() cuts every mirror over in one freeze. The
+    # current state of a running guest's attached disk changes under the copy, so its start,
+    # which fixes its point in time, waits for that freeze. A snapshot or a detached
+    # disk does not change and is copied right away.
+    my $unused = defined($src_drivename) && $src_drivename =~ /^unused/;
+    my $defer = $running && !$snapname && !$unused;
+    # deferring needs a caller that runs the freeze, such as clone_vm(); a live disk move
+    # has none, so do not even ask the storage
+    return if $defer && !$deferred_copies;
+
+    my $class = PVE::Storage::copy_offload_class(
+        $storecfg, $drive->{file}, $storeid, $snapname, $running, { format => $dest->{format} },
+    );
+    return if !$class;
+
+    # 'bulk' smears over a changing source and would need a bitmap-seeded mirror to
+    # converge, which is not implemented, so take the host-side path instead.
+    return if $defer && $class ne 'atomic';
+
+    return ($class, $defer);
+}
+
+# Full clone through the storage backend (pve-storage copy_image). It replaces both the
+# allocation and the host-side copy, since the backend creates the target itself. Returns
+# the new volid and, for a deferred copy, the size to record: until its start, the target
+# is only a reservation.
+my sub clone_disk_offload {
+    my (
+        $storecfg, $source, $dest, $storeid, $class, $defer, $newvollist, $jobs, $completion,
+        $qga, $deferred_copies, $on_frozen,
+    ) = @_;
+
+    my ($vmid, $drive, $snapname) = $source->@{qw(vmid drive snapname)};
+    my $newvmid = $dest->{vmid};
+    my $opts = { format => $dest->{format} };
+
+    if ($defer) {
+        print("offloading full copy to storage backend ($class, deferred)\n");
+
+        my $newvolid = PVE::Storage::vdisk_copy_prepare(
+            $storecfg, $drive->{file}, $storeid, $newvmid, $snapname, $opts,
+        );
+        push @$newvollist, $newvolid;
+
+        # recorded as plain volids: the starts are issued as one batch, so that a backend
+        # able to group them can capture every disk at a single instant
+        push @$deferred_copies,
+            { source => $drive->{file}, target => $newvolid, snap => $snapname };
+
+        print("allocated target volume '$newvolid', copy starts at freeze\n");
+
+        # On the last disk with mirror jobs pending, the cut-over happens here: nothing
+        # after this calls monitor().
+        if (($completion && $completion eq 'complete') && scalar(keys %$jobs) > 0) {
+            PVE::QemuServer::BlockJob::monitor(
+                vm_qmp_peer($vmid), $newvmid, $jobs, $completion, $qga, undef, $on_frozen,
+            );
+        }
+
+        return ($newvolid, scalar(PVE::Storage::volume_size_info($storecfg, $drive->{file}, 10)));
+    }
+
+    print("offloading full copy to storage backend ($class)\n");
+
+    my $newvolid = PVE::Storage::vdisk_copy(
+        $storecfg,
+        $drive->{file},
+        $storeid,
+        $newvmid,
+        $snapname,
+        $opts,
+        sub { print("copy progress: $_[0]%\n") },
+    );
+    push @$newvollist, $newvolid;
+
+    print("created target volume '$newvolid' on the backend\n");
+
+    PVE::Storage::activate_volumes($storecfg, [$newvolid]);
+
+    return ($newvolid, undef);
+}
+
+# $deferred_copies is an optional arrayref collecting storage-offloaded copies whose
+# start must happen inside the caller's guest freeze; see clone_disk_offload() and
+# run_deferred_copies(). Without it, a running source is never offloaded.
 sub clone_disk {
-    my ($storecfg, $source, $dest, $full, $newvollist, $jobs, $completion, $qga, $bwlimit) = @_;
+    my (
+        $storecfg, $source, $dest, $full, $newvollist, $jobs, $completion, $qga, $bwlimit,
+        $deferred_copies,
+    ) = @_;
 
     my ($vmid, $running) = $source->@{qw(vmid running)};
     my ($src_drivename, $drive, $snapname) = $source->@{qw(drivename drive snapname)};
@@ -8077,26 +8255,45 @@ sub clone_disk {
     die "cannot move TPM state while VM is running\n"
         if $use_drive_mirror && $src_drivename eq 'tpmstate0';
 
-    my $newvolid;
+    my ($newvolid, $offload_size);
 
     print "create " . ($full ? 'full' : 'linked') . " clone of drive ";
     print "$src_drivename " if $src_drivename;
     print "($drive->{file})\n";
 
-    if (!$full) {
-        $newvolid = PVE::Storage::vdisk_clone($storecfg, $drive->{file}, $newvmid, $snapname);
-        push @$newvollist, $newvolid;
-    } else {
-        my ($src_storeid) = PVE::Storage::parse_volume_id($drive->{file});
-        my $storeid = $storage || $src_storeid;
+    # A full clone's target storage and format, and whether the backend copies it.
+    my ($src_storeid, $storeid, $dst_format, $offload_class, $defer, $on_frozen);
+    if ($full) {
+        ($src_storeid) = PVE::Storage::parse_volume_id($drive->{file});
+        $storeid = $storage || $src_storeid;
 
-        my $dst_format = resolve_dst_disk_format($storecfg, $storeid, $drive->{file}, $format);
+        $dst_format = resolve_dst_disk_format($storecfg, $storeid, $drive->{file}, $format);
         if ($format && $format ne $dst_format) {
             warn "format '$format' is not supported by the target storage '$storeid' - using"
                 . " '$dst_format' instead\n";
         }
         $dest->{format} = $dst_format;
 
+        # Deferred offloaded copies start inside whichever freeze cuts the mirror jobs
+        # over (this or a later disk's, or clone_vm()'s own when there is none), so the
+        # offloaded and mirrored disks of a VM share an instant. Idempotent, so every
+        # cut-over gets it, including the one a final cloud-init drive triggers.
+        $on_frozen = sub { run_deferred_copies($storecfg, $deferred_copies, @_) }
+            if $deferred_copies;
+
+        ($offload_class, $defer) =
+            clone_disk_offload_class($storecfg, $source, $dest, $storeid, $deferred_copies);
+    }
+
+    if (!$full) {
+        $newvolid = PVE::Storage::vdisk_clone($storecfg, $drive->{file}, $newvmid, $snapname);
+        push @$newvollist, $newvolid;
+    } elsif ($offload_class) {
+        ($newvolid, $offload_size) = clone_disk_offload(
+            $storecfg, $source, $dest, $storeid, $offload_class, $defer, $newvollist, $jobs,
+            $completion, $qga, $deferred_copies, $on_frozen,
+        );
+    } else {
         my $name = undef;
         my $size = undef;
         if (drive_is_cloudinit($drive)) {
@@ -8140,18 +8337,20 @@ sub clone_disk {
             # previous drive-mirrors
             if (($completion && $completion eq 'complete') && (scalar(keys %$jobs) > 0)) {
                 PVE::QemuServer::BlockJob::monitor(
-                    vm_qmp_peer($vmid), $newvmid, $jobs, $completion, $qga,
+                    vm_qmp_peer($vmid), $newvmid, $jobs, $completion, $qga, undef,
+                    $on_frozen,
                 );
             }
             # No data needs to be copied for the cloudinit drive.
         } else {
             clone_disk_copy_data(
-                $storecfg, $source, $dest, $use_drive_mirror, $jobs, $completion, $qga, $bwlimit,
+                $storecfg, $source, $dest, $use_drive_mirror, $jobs, $completion, $qga,
+                $bwlimit, $on_frozen,
             );
         }
     }
 
-    my $size = eval { PVE::Storage::volume_size_info($storecfg, $newvolid, 10) };
+    my $size = $offload_size // eval { PVE::Storage::volume_size_info($storecfg, $newvolid, 10) };
 
     my $disk = dclone($drive);
     delete $disk->{format};

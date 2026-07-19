@@ -1,6 +1,6 @@
 all: test
 
-test: test_snapshot test_cfg_to_cmd test_cfg_to_cmd_aarch64 test_hotplug test_hotplug_aarch64 test_pci_addr_conflicts test_pci_reservation test_qemu_img_convert test_migration test_restore_config test_parse_config test_memory test_agent test_raw_config_write test_api test_api_cloudinit_dump test_mtunnel test_guest_identity test_network
+test: test_snapshot test_cfg_to_cmd test_cfg_to_cmd_aarch64 test_hotplug test_hotplug_aarch64 test_pci_addr_conflicts test_pci_reservation test_qemu_img_convert test_migration test_restore_config test_parse_config test_memory test_agent test_guest_quiesce test_raw_config_write test_api test_api_cloudinit_dump test_mtunnel test_guest_identity test_network
 
 test_snapshot: run_snapshot_tests.pl
 	./run_snapshot_tests.pl
@@ -47,6 +47,9 @@ test_memory: run_memory_tests.pl
 
 test_agent: run_agent_tests.pl
 	./run_agent_tests.pl
+
+test_guest_quiesce: run_guest_quiesce_tests.pl
+	./run_guest_quiesce_tests.pl
 
 test_raw_config_write: run_raw_config_write_tests.pl
 	./run_raw_config_write_tests.pl

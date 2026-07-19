@@ -81,13 +81,82 @@ sub qemu_blockjobs_cancel {
     }
 }
 
+# Run $code with the guest quiesced: fs-frozen through the guest agent where that
+# applies, suspended otherwise or when the freeze fails. A guest that is not running
+# (paused, suspended) is left as it is. $code gets whether the guest is quiesced.
+#
+# The guest is thawed or resumed whatever $code did. A failure to do so is reported with
+# log_warn(), so the task ends with a warning: failing it would discard a finished copy,
+# and the guest agent's freeze on Windows is limited to about ten seconds, after which
+# the thaw itself reports an error.
+sub run_with_guest_quiesced {
+    my ($vmid, $qga, $code) = @_;
+
+    my $mode; # how the guest was quiesced: 'freeze', 'suspend', 'as-is' or undef
+    my $thaw_pending; # a failed freeze whose thaw failed too
+    my $status = eval { mon_cmd($vmid, 'query-status')->{status} };
+    if ($@ || !defined($status)) {
+        # Not knowing whether the guest was paused, do not risk resuming it: run $code
+        # unquiesced, which refuses what needs a quiesced guest.
+        warn "cannot query the state of VM $vmid, not quiescing it - " . ($@ || "no status\n");
+        $status = undef;
+    } elsif ($status ne 'running') {
+        print "vm is not running ($status), leaving it as it is\n";
+        $mode = 'as-is';
+    } elsif (PVE::QemuServer::Agent::guest_fs_freeze_applicable($qga, $vmid)) {
+        print "issuing guest agent 'guest-fsfreeze-freeze' command\n";
+        eval { PVE::QemuServer::Agent::guest_fs_freeze($vmid); };
+        if (my $err = $@) {
+            warn $err;
+            # The freeze may have frozen some filesystems before failing.
+            eval { PVE::QemuServer::Agent::guest_fs_thaw($vmid); };
+            $thaw_pending = 1 if $@;
+        } else {
+            $mode = 'freeze';
+        }
+    }
+    if (!$mode && defined($status)) {
+        print "suspend vm\n";
+        eval { PVE::QemuServer::RunState::vm_suspend($vmid, 1); };
+        if (my $err = $@) {
+            warn $err;
+        } else {
+            $mode = 'suspend';
+        }
+    }
+
+    my @res = eval { $code->(defined($mode)) };
+    my $err = $@;
+
+    if (defined($mode) && $mode eq 'suspend') {
+        print "resume vm\n";
+        eval { PVE::QemuServer::RunState::vm_resume($vmid, 1, 1); };
+        log_warn("failed to resume VM $vmid, it may still be paused - $@") if $@;
+    }
+    if ((defined($mode) && $mode eq 'freeze') || $thaw_pending) {
+        print "issuing guest agent 'guest-fsfreeze-thaw' command\n";
+        eval { PVE::QemuServer::Agent::guest_fs_thaw($vmid); };
+        log_warn("failed to thaw the guest filesystems of VM $vmid, check them in the guest - $@")
+            if $@;
+    }
+
+    die $err if $err;
+
+    return wantarray ? @res : $res[0];
+}
+
 # $completion can be either
 # 'complete': wait until all jobs are ready, job-complete them (default)
 # 'cancel': wait until all jobs are ready, block-job-cancel them
 # 'skip': wait until all jobs are ready, return with block jobs in ready state
 # 'auto': wait until all jobs disappear, only use for jobs which complete automatically
+#
+# $on_frozen is an optional coderef, run while the guest is quiesced at the instant the
+# mirror jobs are cut over, with whether the quiesce succeeded. Clone uses it to start
+# storage-offloaded copies there, so that a VM's offloaded and mirrored disks share one
+# point in time.
 sub monitor {
-    my ($qmp_peer, $vmiddst, $jobs, $completion, $qga, $op) = @_;
+    my ($qmp_peer, $vmiddst, $jobs, $completion, $qga, $op, $on_frozen) = @_;
 
     die "drive mirror: different destination is only supported when peer is main QEMU instance\n"
         if $vmiddst && $qmp_peer->{type} ne 'qmp';
@@ -169,31 +238,24 @@ sub monitor {
                 last if $completion eq 'skip' || $completion eq 'auto';
 
                 if ($qmp_peer->{type} eq 'qmp' && $vmiddst && $vmiddst != $qmp_peer->{id}) {
-                    my $vmid = $qmp_peer->{id};
-                    my $should_fsfreeze =
-                        PVE::QemuServer::Agent::guest_fs_freeze_applicable($qga, $vmid);
-                    if ($should_fsfreeze) {
-                        print "issuing guest agent 'guest-fsfreeze-freeze' command\n";
-                        eval { PVE::QemuServer::Agent::guest_fs_freeze($vmid); };
-                        warn $@ if $@;
-                    } else {
-                        print "suspend vm\n";
-                        eval { PVE::QemuServer::RunState::vm_suspend($vmid, 1); };
-                        warn $@ if $@;
-                    }
+                    run_with_guest_quiesced(
+                        $qmp_peer->{id},
+                        $qga,
+                        sub {
+                            my ($quiesced) = @_;
+                            # Storage-offloaded copies start here: their point in time is
+                            # fixed by the start, so doing it inside the freeze is what
+                            # puts them at the same instant as the mirrored disks cut
+                            # over below. The cut-over happens either way.
+                            eval { $on_frozen->($quiesced) if $on_frozen; };
+                            my $err = $@;
 
-                    # if we clone a disk for a new target vm, we don't switch the disk
-                    qemu_blockjobs_cancel($qmp_peer, $jobs);
+                            # if we clone a disk for a new target vm, we don't switch the disk
+                            qemu_blockjobs_cancel($qmp_peer, $jobs);
 
-                    if ($should_fsfreeze) {
-                        print "issuing guest agent 'guest-fsfreeze-thaw' command\n";
-                        eval { PVE::QemuServer::Agent::guest_fs_thaw($vmid); };
-                        warn $@ if $@;
-                    } else {
-                        print "resume vm\n";
-                        eval { PVE::QemuServer::RunState::vm_resume($vmid, 1, 1); };
-                        warn $@ if $@;
-                    }
+                            die $err if $err;
+                        },
+                    );
 
                     last;
                 } else {
@@ -284,6 +346,7 @@ sub qemu_drive_mirror {
         $qga,
         $bwlimit,
         $src_bitmap,
+        $on_frozen,
     ) = @_;
 
     my $device_id = "drive-$drive_id";
@@ -319,7 +382,7 @@ sub qemu_drive_mirror {
         die "mirroring error: $err\n";
     }
 
-    monitor(vm_qmp_peer($vmid), $vmiddst, $jobs, $completion, $qga);
+    monitor(vm_qmp_peer($vmid), $vmiddst, $jobs, $completion, $qga, undef, $on_frozen);
 }
 
 # Callers should version guard this (only available with a binary >= QEMU 8.2)
@@ -523,6 +586,7 @@ sub blockdev_mirror {
         $completion,
         $options->{'guest-agent'},
         'mirror',
+        $options->{'on-frozen'},
     );
 }
 
@@ -546,6 +610,7 @@ sub mirror {
             $options->{'guest-agent'},
             $options->{bwlimit},
             $source->{bitmap},
+            $options->{'on-frozen'},
         );
     }
 }
